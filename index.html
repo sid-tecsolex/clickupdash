@@ -378,7 +378,29 @@ tbody td{padding:10px 10px 10px 0;vertical-align:middle}
 
     <!-- DAILY STATUS REPORT -->
     <div class="sec"><div class="sec-lbl">Daily status report</div><div class="sec-line"></div>
-      <button class="ds-export-btn" onclick="exportStatus()">⬇ Export report</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button class="ds-export-btn" onclick="exportStatus()">⬇ Export report</button>
+        <button class="ds-export-btn" id="send-email-btn" onclick="sendEmailNow()" style="background:rgba(59,130,246,.1);border-color:rgba(59,130,246,.25);color:#60a5fa">✉ Send email</button>
+        <label style="display:flex;align-items:center;gap:6px;font-size:10px;color:var(--text3);font-family:var(--mono);cursor:pointer;padding:5px 10px;border:1px solid var(--border2);border-radius:var(--r)">
+          <input type="checkbox" id="automation-toggle" onchange="toggleAutomation()" style="cursor:pointer">
+          Daily auto-send (9 AM IST)
+        </label>
+        <span id="email-status-msg" style="font-size:10px;color:var(--text3);font-family:var(--mono)"></span>
+        <button class="btn-sm" style="padding:5px 10px;font-size:10px" onclick="toggleEmailConfig()">⚙</button>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:16px;display:none" id="email-config-card">
+      <div class="card-t">Email worker connection</div>
+      <div class="fg" style="margin-bottom:0">
+        <label class="fl">Worker URL + Secret Key</label>
+        <input type="text" class="fi" id="email-worker-url" placeholder="https://clickup-email.your-subdomain.workers.dev"/>
+        <p class="fh">One-time setup — paste your deployed email worker URL. The dashboard key is entered separately below.</p>
+      </div>
+      <div class="fg" style="margin-bottom:0;margin-top:10px">
+        <label class="fl">Dashboard Secret Key</label>
+        <input type="password" class="fi" id="email-worker-key" placeholder="the DASH_SECRET you set in the worker"/>
+      </div>
+      <button class="btn-go" style="margin-top:12px" onclick="saveEmailConfig()">Save connection</button>
     </div>
     <div class="ds-wrap">
       <!-- Overall snapshot -->
@@ -690,6 +712,7 @@ function renderAll(){
   renderKPIs();renderStatusChart();renderPrioChart();renderProjBars();
   renderProjHealth();renderCompChart();renderWorkload();renderPie();
   renderAssigneeCards();renderDailyStatus();buildFilters();applyFilters();
+  refreshAutomationStatus();
 }
 
 var TTIP={backgroundColor:'#111827',titleColor:'#e8edf5',bodyColor:'#94a3b8',borderColor:'rgba(255,255,255,.1)',borderWidth:1};
@@ -1217,7 +1240,102 @@ window.exportStatus=function(){
 };
 
 
-window.closeDrill=closeDrill;
+// ── EMAIL WORKER INTEGRATION ──────────────────────────────────────────────
+function getEmailWorkerUrl(){return localStorage.getItem('email_worker_url')||''}
+function getEmailWorkerKey(){return localStorage.getItem('email_worker_key')||''}
+
+window.toggleEmailConfig=function(){
+  var card=$('email-config-card');
+  var isHidden=card.style.display==='none';
+  card.style.display=isHidden?'block':'none';
+  if(isHidden){
+    $('email-worker-url').value=getEmailWorkerUrl();
+    $('email-worker-key').value=getEmailWorkerKey();
+  }
+};
+
+window.saveEmailConfig=function(){
+  var u=$('email-worker-url').value.trim().replace(/\/$/,'');
+  var k=$('email-worker-key').value.trim();
+  if(!u||!k){
+    $('email-status-msg').textContent='Enter both URL and key';
+    $('email-status-msg').style.color='var(--danger)';
+    return;
+  }
+  localStorage.setItem('email_worker_url',u);
+  localStorage.setItem('email_worker_key',k);
+  $('email-status-msg').textContent='Saved ✓';
+  $('email-status-msg').style.color='var(--success)';
+  $('email-config-card').style.display='none';
+  refreshAutomationStatus();
+};
+
+async function refreshAutomationStatus(){
+  var u=getEmailWorkerUrl(),k=getEmailWorkerKey();
+  if(!u||!k)return;
+  try{
+    var res=await fetch(u+'/status?key='+encodeURIComponent(k));
+    var data=await res.json();
+    if($('automation-toggle'))$('automation-toggle').checked=!!data.automationEnabled;
+  }catch(e){/* silent — worker may not be configured yet */}
+}
+
+window.toggleAutomation=async function(){
+  var u=getEmailWorkerUrl(),k=getEmailWorkerKey();
+  if(!u||!k){
+    showErr('Set up the email worker connection first (⚙ icon next to Send Email).');
+    $('automation-toggle').checked=false;
+    toggleEmailConfig();
+    return;
+  }
+  var on=$('automation-toggle').checked;
+  $('email-status-msg').textContent='Updating…';
+  $('email-status-msg').style.color='var(--text3)';
+  try{
+    var res=await fetch(u+'/toggle?key='+encodeURIComponent(k)+'&on='+on,{method:'POST'});
+    var data=await res.json();
+    if(data.ok){
+      $('email-status-msg').textContent=on?'Daily auto-send is ON':'Daily auto-send is OFF';
+      $('email-status-msg').style.color=on?'var(--success)':'var(--text3)';
+    }else{
+      throw new Error(data.error||'Failed to update');
+    }
+  }catch(e){
+    $('email-status-msg').textContent='Error: '+e.message;
+    $('email-status-msg').style.color='var(--danger)';
+    $('automation-toggle').checked=!on;
+  }
+};
+
+window.sendEmailNow=async function(){
+  var u=getEmailWorkerUrl(),k=getEmailWorkerKey();
+  if(!u||!k){
+    toggleEmailConfig();
+    $('email-status-msg').textContent='Set up email worker connection first';
+    $('email-status-msg').style.color='var(--warning)';
+    return;
+  }
+  var btn=$('send-email-btn');
+  btn.disabled=true;btn.textContent='Sending…';
+  $('email-status-msg').textContent='';
+  try{
+    var res=await fetch(u+'/send-now?key='+encodeURIComponent(k));
+    var data=await res.json();
+    if(data.ok){
+      $('email-status-msg').textContent='✓ Sent: '+data.subject;
+      $('email-status-msg').style.color='var(--success)';
+    }else{
+      throw new Error(data.error||'Send failed');
+    }
+  }catch(e){
+    $('email-status-msg').textContent='Error: '+e.message;
+    $('email-status-msg').style.color='var(--danger)';
+  }finally{
+    btn.disabled=false;btn.textContent='✉ Send email';
+  }
+};
+
+
 </script>
 </body>
 </html>

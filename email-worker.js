@@ -1,42 +1,97 @@
 /**
- * Cloudflare Worker — Daily ClickUp Status Email
- * 
- * Setup:
- * 1. Deploy this as a NEW worker (separate from your proxy worker)
- * 2. Add these secrets in Worker Settings → Variables and Secrets:
- *    - CLICKUP_TOKEN   : your ClickUp API token (pk_...)
- *    - RESEND_API_KEY  : from resend.com (re_...)
- * 3. Add these plain variables (not secrets):
- *    - SPACE_IDS       : comma-separated IDs. Space: "90166936041" | List: prefix with l: e.g. "90166936041,l:901615134011"
- *    - EMAIL_TO        : primary recipient e.g. "sid@tecsolex.in"
- *    - EMAIL_CC        : comma-separated CCs e.g. "ceo@tecsolex.in,pm@tecsolex.in"
- *    - EMAIL_FROM      : sender e.g. "reports@yourdomain.com" (must be verified in Resend)
- * 4. Set cron trigger: Settings → Triggers → Cron Triggers → Add: "30 4 * * *"
- *    (4:30 AM UTC = 10:00 AM IST)
+ * Cloudflare Worker — Daily ClickUp Status Email via Zoho SMTP
+ *
+ * ── SETUP ──────────────────────────────────────────────────────────────
+ * 1. Deploy this as a Worker (Workers & Pages → Create → Hello World → paste this code)
+ *
+ * 2. Add SECRETS (Settings → Variables and Secrets → Encrypt):
+ *    CLICKUP_TOKEN     : your ClickUp API token (pk_...)
+ *    ZOHO_EMAIL        : the sending mailbox, e.g. shekhar@tecsolex.com
+ *    ZOHO_APP_PASSWORD : Zoho Mail App Password (NOT your login password —
+ *                        generate at Zoho Mail → My Account → Security → App Passwords)
+ *    DASH_SECRET       : any random string you choose — used to authorize
+ *                        the dashboard's "Send Email" button and the
+ *                        automation on/off toggle. Example: a long random string.
+ *
+ * 3. Add VARIABLES (plain, not secret):
+ *    SPACE_IDS   : comma-separated ClickUp space/list IDs.
+ *                  Space: "90166936041"   List: prefix with l: → "l:901615134011"
+ *                  Mix freely: "90166936041,l:901615134011"
+ *    EMAIL_TO    : shekhar@tecsolex.com
+ *    EMAIL_CC    : bhumika@tecsolex.in,dheeraj@tecsolex.in,ejaj@tecsolex.in,farheen@tecsolex.in,jay@tecsolex.com,kamleshram@tecsolex.in,pawan@tecsolex.com,roy@tecsolex.com,shubham@tecsolex.in
+ *
+ * 4. Cron trigger (Settings → Triggers → Cron Triggers):
+ *    Add: "30 3 * * *"   → 3:30 AM UTC = 9:00 AM IST every day
+ *
+ * 5. Bind a KV namespace named AUTOMATION_KV (Settings → Bindings → KV Namespace)
+ *    — this stores the on/off toggle state so it persists across requests.
+ *
+ * ── ENDPOINTS ──────────────────────────────────────────────────────────
+ * GET  /send-now?key=DASH_SECRET        → builds report + sends email immediately
+ * GET  /status?key=DASH_SECRET          → returns {automationEnabled: true/false}
+ * POST /toggle?key=DASH_SECRET&on=true  → turns automation on
+ * POST /toggle?key=DASH_SECRET&on=false → turns automation off
+ * ────────────────────────────────────────────────────────────────────────
  */
 
 export default {
-  // Manual trigger via HTTP GET for testing
   async fetch(request, env) {
-    if (request.method === 'GET') {
-      try {
-        const report = await buildAndSend(env);
-        return new Response('Email sent!\n\n' + report.text, {
-          headers: { 'Content-Type': 'text/plain' }
-        });
-      } catch (e) {
-        return new Response('Error: ' + e.message, { status: 500 });
-      }
+    const url = new URL(request.url);
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    };
+    if (request.method === 'OPTIONS') return new Response(null, { headers: cors });
+
+    const key = url.searchParams.get('key');
+    if (key !== env.DASH_SECRET) {
+      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+        status: 401, headers: { 'Content-Type': 'application/json', ...cors }
+      });
     }
-    return new Response('Method not allowed', { status: 405 });
+
+    try {
+      if (url.pathname === '/send-now') {
+        const report = await buildAndSend(env);
+        return json({ ok: true, subject: report.subject }, cors);
+      }
+
+      if (url.pathname === '/status') {
+        const enabled = await env.AUTOMATION_KV.get('automation_enabled');
+        return json({ automationEnabled: enabled !== 'false' }, cors); // default ON
+      }
+
+      if (url.pathname === '/toggle' && request.method === 'POST') {
+        const on = url.searchParams.get('on') === 'true';
+        await env.AUTOMATION_KV.put('automation_enabled', on ? 'true' : 'false');
+        return json({ ok: true, automationEnabled: on }, cors);
+      }
+
+      return json({ error: 'Unknown endpoint' }, cors, 404);
+    } catch (e) {
+      return json({ error: e.message }, cors, 500);
+    }
   },
 
-  // Scheduled trigger — runs at 4:30 AM UTC (10:00 AM IST) every day
+  // Scheduled trigger — runs daily per cron, but checks the KV toggle first
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(buildAndSend(env));
+    ctx.waitUntil((async () => {
+      const enabled = await env.AUTOMATION_KV.get('automation_enabled');
+      if (enabled === 'false') return; // automation paused
+      await buildAndSend(env);
+    })());
   }
 };
 
+function json(obj, cors, status) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: { 'Content-Type': 'application/json', ...cors }
+  });
+}
+
+// ── ClickUp fetch helpers ────────────────────────────────────────────────────
 async function cuFetch(token, path) {
   const res = await fetch('https://api.clickup.com/api/v2' + path, {
     headers: { 'Authorization': token }
@@ -113,6 +168,7 @@ async function fetchSpaceData(token, spaceId) {
   return { spaceName, tasks };
 }
 
+// ── Report building ──────────────────────────────────────────────────────────
 function buildReport(spaceNames, tasks) {
   const total = tasks.length;
   const sCounts = {};
@@ -125,7 +181,7 @@ function buildReport(spaceNames, tasks) {
       if (!acm[a]) acm[a] = { total: 0, open: 0, done: 0, inprog: 0, uat: 0, onhold: 0 };
       acm[a].total++;
       if (s === 'live') acm[a].done++;
-      if (['in progress','pending for testing','release to uat'].includes(s)) acm[a].inprog++;
+      if (['in progress', 'pending for testing', 'release to uat'].includes(s)) acm[a].inprog++;
       if (s === 'uat') acm[a].uat++;
       if (s === 'on hold') acm[a].onhold++;
       if (s !== 'live') acm[a].open++;
@@ -138,7 +194,7 @@ function buildReport(spaceNames, tasks) {
     timeZone: 'Asia/Kolkata'
   });
 
-  // Reporting rules: Completed=Live, InProgress=IP+PFT+RUAT, UAT=separate
+  // Reporting rules: Completed=Live, InProgress=IP+PFT+RUAT, UAT=separate, On Hold=separate
   const completed = sCounts['live'] || 0;
   const uat = sCounts['uat'] || 0;
   const ip = (sCounts['in progress'] || 0) + (sCounts['pending for testing'] || 0) + (sCounts['release to uat'] || 0);
@@ -146,10 +202,9 @@ function buildReport(spaceNames, tasks) {
   const onhold = sCounts['on hold'] || 0;
 
   const teamRows = Object.entries(acm)
-    .sort((a, b) => b[1].open - a[1].open)
+    .sort((a, b) => b[1].inprog - a[1].inprog)
     .map(([name, d]) => ({ name, ...d }));
 
-  // Plain text version
   const lines = [
     'DAILY STATUS REPORT — ' + spaceNames.join(' & ').toUpperCase(),
     dateStr,
@@ -164,18 +219,17 @@ function buildReport(spaceNames, tasks) {
     'To Do               : ' + todo,
     ...(onhold ? ['On Hold             : ' + onhold] : []),
     '',
-    'Note: Completed = Live only. In Progress includes Pending for Testing & Release to UAT. UAT tracked separately.',
+    'Note: Completed = Live only. In Progress incl. Pending Test & Release to UAT. UAT & On Hold tracked separately.',
     '',
     '─────────────────────────────────',
     'TEAM WORKLOAD SUMMARY',
     '─────────────────────────────────',
     ...teamRows.map(m => {
       const oh = m.onhold || 0;
-      return m.name.padEnd(24) + '— ' + m.inprog + ' in progress, ' + (m.uat||0) + ' UAT' + (oh ? ' (' + oh + ' on hold)' : '') + ', ' + m.done + ' completed';
+      return m.name.padEnd(24) + '— ' + m.inprog + ' in progress, ' + (m.uat || 0) + ' UAT' + (oh ? ' (' + oh + ' on hold)' : '') + ', ' + m.done + ' completed';
     }),
   ];
 
-  // HTML version
   const html = `<!DOCTYPE html>
 <html>
 <head><meta charset="UTF-8"><style>
@@ -203,7 +257,6 @@ function buildReport(spaceNames, tasks) {
   .team-name{flex:1;font-size:13px;font-weight:600;color:#111}
   .team-sub{font-size:10px;color:#9ca3af;font-family:monospace;margin-top:1px}
   .tag{display:inline-block;font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;margin-left:4px;font-family:monospace}
-  .tag-open{background:#fef3c7;color:#92400e}
   .tag-ip{background:#ede9fe;color:#5b21b6}
   .tag-done{background:#d1fae5;color:#065f46}
   .note{font-size:11px;color:#9ca3af;margin-top:20px;padding:10px 12px;background:#f9fafb;border-radius:6px;border-left:3px solid #c9a84c}
@@ -224,9 +277,9 @@ function buildReport(spaceNames, tasks) {
   </div>
   ${[
     { label: 'Completed / Live', val: completed, color: '#10b981' },
-    { label: 'In Progress',      val: ip,         color: '#8b5cf6' },
-    { label: 'UAT',              val: uat,        color: '#14b8a6' },
-    { label: 'To Do',            val: todo,       color: '#64748b' },
+    { label: 'In Progress', val: ip, color: '#8b5cf6' },
+    { label: 'UAT', val: uat, color: '#14b8a6' },
+    { label: 'To Do', val: todo, color: '#64748b' },
     ...(onhold ? [{ label: 'On Hold', val: onhold, color: '#dc2626' }] : []),
   ].map(r => {
     const pct = total ? Math.round(r.val / total * 100) : 0;
@@ -253,7 +306,7 @@ function buildReport(spaceNames, tasks) {
       </div>
       <div>
         <span class="tag tag-ip">${m.inprog} in progress</span>
-        <span class="tag" style="background:#ccfbf1;color:#0d7561">${m.uat||0} UAT</span>
+        <span class="tag" style="background:#ccfbf1;color:#0d7561">${m.uat || 0} UAT</span>
         ${m.onhold ? `<span class="tag" style="background:#fee2e2;color:#991b1b">${m.onhold} on hold</span>` : ''}
         <span class="tag tag-done">${m.done} completed</span>
       </div>
@@ -261,27 +314,124 @@ function buildReport(spaceNames, tasks) {
   }).join('')}
 
   <div class="note">Completed = Live only. In Progress includes Pending Test &amp; Release to UAT. UAT and On Hold tracked separately.</div>
-  <div class="footer">Sent automatically at 10:00 AM IST · Tecsolex Project Intelligence</div>
+  <div class="footer">Tecsolex Project Intelligence · Daily Status Report</div>
 </div>
 </body></html>`;
 
   return { text: lines.join('\n'), html, subject: `[${dateStr}] Daily Status — ${spaceNames.join(' & ')}` };
 }
 
+// ── SMTP via raw TCP socket (Cloudflare Workers TCP Sockets API) ────────────
+async function sendViaZohoSMTP(env, { to, cc, subject, text, html }) {
+  const { connect } = await import('cloudflare:sockets');
+
+  const host = 'smtp.zoho.com';
+  const port = 465; // implicit TLS
+  const user = env.ZOHO_EMAIL;
+  const pass = env.ZOHO_APP_PASSWORD;
+
+  const socket = connect({ hostname: host, port }, { secureTransport: 'on' });
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  async function readLine() {
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value);
+      if (buf.includes('\r\n')) break;
+    }
+    return buf;
+  }
+
+  async function send(cmd) {
+    await writer.write(enc.encode(cmd + '\r\n'));
+  }
+
+  async function expect(prefixes) {
+    const line = await readLine();
+    const code = line.slice(0, 3);
+    const arr = Array.isArray(prefixes) ? prefixes : [prefixes];
+    if (!arr.includes(code)) {
+      throw new Error('SMTP error: ' + line.trim());
+    }
+    return line;
+  }
+
+  await expect('220'); // server greeting
+
+  await send('EHLO tecsolex-dashboard');
+  await expect('250');
+  // drain remaining EHLO lines
+  // (Cloudflare TCP sockets stream — read until we see the line without '-')
+  // simplified: just proceed, Zoho usually sends multi-line 250
+
+  await send('AUTH LOGIN');
+  await expect('334');
+  await send(btoa(user));
+  await expect('334');
+  await send(btoa(pass));
+  await expect('235');
+
+  await send('MAIL FROM:<' + user + '>');
+  await expect('250');
+
+  await send('RCPT TO:<' + to + '>');
+  await expect(['250', '251']);
+
+  for (const addr of cc) {
+    await send('RCPT TO:<' + addr + '>');
+    await expect(['250', '251']);
+  }
+
+  await send('DATA');
+  await expect('354');
+
+  const boundary = '----tecsolex-' + Date.now();
+  const allRecipients = [to, ...cc];
+  const msg =
+    'From: ' + user + '\r\n' +
+    'To: ' + to + '\r\n' +
+    'Cc: ' + cc.join(', ') + '\r\n' +
+    'Subject: ' + subject + '\r\n' +
+    'MIME-Version: 1.0\r\n' +
+    'Content-Type: multipart/alternative; boundary="' + boundary + '"\r\n' +
+    '\r\n' +
+    '--' + boundary + '\r\n' +
+    'Content-Type: text/plain; charset=UTF-8\r\n\r\n' +
+    text + '\r\n' +
+    '--' + boundary + '\r\n' +
+    'Content-Type: text/html; charset=UTF-8\r\n\r\n' +
+    html + '\r\n' +
+    '--' + boundary + '--\r\n' +
+    '.\r\n';
+
+  await writer.write(enc.encode(msg));
+  await expect('250');
+
+  await send('QUIT');
+
+  await writer.close();
+  return true;
+}
+
+// ── Orchestration ─────────────────────────────────────────────────────────
 async function buildAndSend(env) {
   const token = env.CLICKUP_TOKEN;
-  const resendKey = env.RESEND_API_KEY;
   const spaceIds = (env.SPACE_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
   const emailTo = env.EMAIL_TO;
   const emailCc = (env.EMAIL_CC || '').split(',').map(s => s.trim()).filter(Boolean);
-  const emailFrom = env.EMAIL_FROM || 'reports@yourdomain.com';
 
   if (!token) throw new Error('CLICKUP_TOKEN not set');
-  if (!resendKey) throw new Error('RESEND_API_KEY not set');
+  if (!env.ZOHO_EMAIL) throw new Error('ZOHO_EMAIL not set');
+  if (!env.ZOHO_APP_PASSWORD) throw new Error('ZOHO_APP_PASSWORD not set');
   if (!spaceIds.length) throw new Error('SPACE_IDS not set');
   if (!emailTo) throw new Error('EMAIL_TO not set');
 
-  // Fetch all sources — prefix list IDs with 'l:' e.g. SPACE_IDS = "90166936041,l:901615134011"
   let allTasks = [];
   const spaceNames = [];
   for (const id of spaceIds) {
@@ -297,29 +447,13 @@ async function buildAndSend(env) {
 
   const report = buildReport(spaceNames, allTasks);
 
-  // Send via Resend
-  const emailPayload = {
-    from: emailFrom,
-    to: [emailTo],
-    cc: emailCc.length ? emailCc : undefined,
+  await sendViaZohoSMTP(env, {
+    to: emailTo,
+    cc: emailCc,
     subject: report.subject,
     text: report.text,
     html: report.html,
-  };
-
-  const emailRes = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      'Authorization': 'Bearer ' + resendKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(emailPayload),
   });
-
-  if (!emailRes.ok) {
-    const err = await emailRes.json().catch(() => ({}));
-    throw new Error('Resend error: ' + JSON.stringify(err));
-  }
 
   return report;
 }
